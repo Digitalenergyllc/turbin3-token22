@@ -5,7 +5,7 @@ use anchor_spl::token_interface::{
     approve, initialize_mint2, mint_close_authority_initialize, spl_token_2022, transfer_checked, transfer_fee_initialize, Approve,
     InitializeMint2, Mint, MintCloseAuthorityInitialize, TokenInterface, TransferChecked, TransferFeeInitialize, default_account_state_initialize, metadata_pointer_initialize, token_metadata_initialize,
 DefaultAccountStateInitialize, MetadataPointerInitialize, TokenMetadataInitialize, transfer_checked_with_fee, TransferCheckedWithFee,
-thaw_account, ThawAccount,
+thaw_account, ThawAccount, permanent_delegate_initialize, PermanentDelegateInitialize,
 };
 use spl_token_2022::{
     extension::{
@@ -299,6 +299,16 @@ pub struct TransferWithFee<'info> {
     pub owner: Signer<'info>,
     pub token_program: Interface<'info, TokenInterface>,
 }
+#[derive(Accounts)]
+pub struct CreatePrivateStablecoinMint<'info> {
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    /// CHECK: created and initialized in the handler.
+    #[account(mut, signer)]
+    pub mint: UncheckedAccount<'info>,
+    pub token_program: Interface<'info, TokenInterface>,
+    pub system_program: Program<'info, System>,
+}
         /// Week 4, Task 2: transfer that states the exact fee up front.
     /// The fee is computed from the mint's live config for the current epoch,
     /// read through StateWithExtensions (Task 3), never from a cached rate.
@@ -334,6 +344,140 @@ pub struct TransferWithFee<'info> {
             fee,
         )?;
         msg!("sent {} with fee {}", amount, fee);
+        Ok(())
+    }    /// Week 4, Task 5: re-issued stablecoin. Task 1's extension set, plus a
+    /// seizure authority (PermanentDelegate) and confidential transfers with
+    /// manual approval. A fee mint that goes confidential also needs
+    /// ConfidentialTransferFeeConfig, so the fee on a hidden amount stays hidden.
+    pub fn create_private_stablecoin_mint(
+        ctx: Context<CreatePrivateStablecoinMint>,
+        decimals: u8,
+        basis_points: u16,
+        maximum_fee: u64,
+        name: String,
+        symbol: String,
+        uri: String,
+        withdraw_withheld_authority_elgamal_pubkey: [u8; 32],
+    ) -> Result<()> {
+        let payer = ctx.accounts.payer.key();
+        let mint_key = ctx.accounts.mint.key();
+        let token_program = ctx.accounts.token_program.key();
+        let mint_info = ctx.accounts.mint.to_account_info();
+        let program_info = ctx.accounts.token_program.to_account_info();
+        let infos = [mint_info.clone(), program_info.clone()];
+
+        // Phase 1: size for seven fixed-length extensions, fund the metadata.
+        let space = ExtensionType::try_calculate_account_len::<MintState>(&[
+            ExtensionType::TransferFeeConfig,
+            ExtensionType::MetadataPointer,
+            ExtensionType::DefaultAccountState,
+            ExtensionType::MintCloseAuthority,
+            ExtensionType::PermanentDelegate,
+            ExtensionType::ConfidentialTransferMint,
+            ExtensionType::ConfidentialTransferFeeConfig,
+        ])?;
+        let metadata_len = 4 + 32 + 32 + (4 + name.len()) + (4 + symbol.len()) + (4 + uri.len()) + 4;
+        let lamports = Rent::get()?.minimum_balance(space + metadata_len);
+
+        anchor_lang::system_program::create_account(
+            CpiContext::new(
+                ctx.accounts.system_program.key(),
+                anchor_lang::system_program::CreateAccount {
+                    from: ctx.accounts.payer.to_account_info(),
+                    to: mint_info.clone(),
+                },
+            ),
+            lamports,
+            space as u64,
+            &token_program,
+        )?;
+
+        // Phase 2a: carried forward from Task 1.
+        transfer_fee_initialize(
+            CpiContext::new(token_program, TransferFeeInitialize {
+                token_program_id: program_info.clone(),
+                mint: mint_info.clone(),
+            }),
+            Some(&payer),
+            Some(&payer),
+            basis_points,
+            maximum_fee,
+        )?;
+        metadata_pointer_initialize(
+            CpiContext::new(token_program, MetadataPointerInitialize {
+                token_program_id: program_info.clone(),
+                mint: mint_info.clone(),
+            }),
+            Some(payer),
+            Some(mint_key),
+        )?;
+        default_account_state_initialize(
+            CpiContext::new(token_program, DefaultAccountStateInitialize {
+                token_program_id: program_info.clone(),
+                mint: mint_info.clone(),
+            }),
+            &AccountState::Frozen,
+        )?;
+        mint_close_authority_initialize(
+            CpiContext::new(token_program, MintCloseAuthorityInitialize {
+                token_program_id: program_info.clone(),
+                mint: mint_info.clone(),
+            }),
+            Some(&payer),
+        )?;
+
+        // Phase 2b: new for the re-issue.
+        permanent_delegate_initialize(
+            CpiContext::new(token_program, PermanentDelegateInitialize {
+                token_program_id: program_info.clone(),
+                mint: mint_info.clone(),
+            }),
+            &payer, // seizure authority
+        )?;
+        invoke(
+            &confidential_instruction::initialize_mint(
+                &token_program,
+                &mint_key,
+                Some(payer), // approves accounts for confidential use
+                false,       // approve_policy = manual
+                None,        // no auditor key
+            )?,
+            &infos,
+        )?;
+        // Must come after both TransferFeeConfig and ConfidentialTransferMint.
+        invoke(
+            &confidential_fee_instruction::initialize_confidential_transfer_fee_config(
+                &token_program,
+                &mint_key,
+                Some(payer),
+                &withdraw_withheld_authority_elgamal_pubkey.into(),
+            )?,
+            &infos,
+        )?;
+
+        // Phase 3: seal.
+        initialize_mint2(
+            CpiContext::new(token_program, InitializeMint2 { mint: mint_info.clone() }),
+            decimals,
+            &payer,
+            Some(&payer),
+        )?;
+
+        // Phase 4: metadata.
+        token_metadata_initialize(
+            CpiContext::new(token_program, TokenMetadataInitialize {
+                program_id: program_info,
+                metadata: mint_info.clone(),
+                update_authority: ctx.accounts.payer.to_account_info(),
+                mint_authority: ctx.accounts.payer.to_account_info(),
+                mint: mint_info,
+            }),
+            name,
+            symbol,
+            uri,
+        )?;
+
+        msg!("private stablecoin mint {} created", mint_key);
         Ok(())
     }
     /// `InterfaceAccount<'info, Mint>` looks like it gives you the whole mint.
